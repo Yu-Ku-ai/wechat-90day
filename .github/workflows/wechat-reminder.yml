@@ -1,0 +1,160 @@
+name: 90天微信行动提醒
+on:
+  schedule:
+    - cron: '35 0 * * *'   # 北京时间 08:35
+    - cron: '5 6 * * *'    # 北京时间 14:05
+    - cron: '5 14 * * *'   # 北京时间 22:05
+  workflow_dispatch:
+    inputs:
+      slot:
+        description: 'test=测试通道；其他选项=立即发送当天提醒'
+        type: choice
+        default: test
+        options: [test, morning, afternoon, evening]
+permissions:
+  contents: read
+jobs:
+  remind:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    env:
+      SCT_SENDKEY: ${{ secrets.SCT_SENDKEY }}
+      START_DATE: ${{ vars.START_DATE }}
+      PLAN_ENABLED: ${{ vars.PLAN_ENABLED }}
+      EVENT_NAME: ${{ github.event_name }}
+      EVENT_SCHEDULE: ${{ github.event.schedule }}
+      MANUAL_SLOT: ${{ inputs.slot }}
+    steps:
+      - name: 执行提醒
+        shell: bash
+        run: |
+          python3 - <<'PYCODE'
+          # -*- coding: utf-8 -*-
+          """90天行动提醒；仅依赖 Python 3.9+ 标准库。"""
+          import argparse
+          import datetime as dt
+          import json
+          import os
+          import re
+          import sys
+          import urllib.parse
+          import urllib.request
+          from zoneinfo import ZoneInfo
+
+          TZ = ZoneInfo("Asia/Shanghai")
+          SCHEDULES = {"35 0 * * *": "morning", "5 6 * * *": "afternoon", "5 14 * * *": "evening"}
+          TIMES = {"morning": (8, 35), "afternoon": (14, 5), "evening": (22, 5)}
+          PHASES = [
+              (14, "恢复生活秩序",
+               "固定起床时间；洗漱后整理一下生活空间。今天先安排30分钟求职或职业探索。",
+               "做一个求职小任务（看岗位、改简历或投递）；活动10分钟，冷天可室内活动。",
+               "记录一件今天真正完成的事。五项完成三项就达标；明天只安排一件重要小事。"),
+              (30, "建立自主行动",
+               "今天选定一个求职或技能小任务，写下完成标准；先开始5分钟。",
+               "完成一小段学习或求职行动。安排短时间运动；本周试着联系一位朋友或恢复一项兴趣。",
+               "回顾今天有没有把思考变成行动；看看手机使用时间，明天只调整一个小习惯。"),
+              (60, "建立发展方向",
+               "安排一个明确的职业任务；已经入职则选择一件工作后的成长小事。",
+               "推进求职/工作或职业技能练习；选定一个小成果。保持活动或兴趣时间。",
+               "记下今天的成果和遇到的障碍。本周找机会梳理基本开支、接触同兴趣伙伴。"),
+              (90, "巩固生活方式",
+               "选一个已证实有效的习惯继续做，安排一件有价值的小事。",
+               "维持工作、技能学习、活动或兴趣的节奏；状态差时缩小任务，不必强撑。",
+               "保留有效做法，删去难以持续的安排；根据真实体验调整明天的任务。"),
+          ]
+          CHECKLIST = "基础打卡：按时起床 / 求职或职业成长 / 身体活动 / 学习小事 / 记录进步。完成其中三项即可。"
+          WEEKLY = ["本周真正完成了什么？", "哪些因素帮助或阻碍了行动？", "下周只调整哪一个具体做法？"]
+          WEEK_FOCUS = [
+              "先建立起床和求职的最低标准。", "找出最容易开始的时间与地点。",
+              "恢复一个兴趣活动或联系朋友。", "比较手机使用与真正投入的时间。",
+              "从实际体验选择一个职业技能。", "梳理生活成本与收入目标。",
+              "记录一项看得见的技能成果。", "建立一次共同兴趣或社交安排。",
+              "验证哪些任务安排最有效。", "保留能长期做的最低标准。",
+              "重新安排工作、娱乐与成长时间。", "复盘中断后重新开始的经验。",
+              "整理90天的证据和下一步。"
+          ]
+          def message(day, slot):
+              if not 1 <= day <= 90 or slot not in TIMES:
+                  raise ValueError("day=1..90, slot=morning/afternoon/evening")
+              for end, phase, morning, afternoon, evening in PHASES:
+                  if day <= end:
+                      break
+              label = {"morning":"早间启动", "afternoon":"午后行动", "evening":"晚间复盘"}[slot]
+              text = {"morning": morning, "afternoon": afternoon, "evening": evening}[slot]
+              body = [f"## 第 {day}/90 天：{phase}", text, CHECKLIST]
+              if slot == "morning":
+                  body.append("今日原则：先做一点，不等待完美状态。")
+              if slot == "evening":
+                  if day % 7 == 0 or day == 90:
+                      body += ["## 每周回顾", *WEEKLY, WEEK_FOCUS[min((day-1)//7, len(WEEK_FOCUS)-1)]]
+                  if day in (30, 60, 90):
+                      body.append("月度评估：生活秩序、行动持续性、自我认可，分别打0—10分。写下一条真实证据。")
+                  if day in (14, 30, 60):
+                      body.append("阶段回顾：明天进入下一阶段。保留有效做法，不适合的任务可以调整。")
+                  if day == 90:
+                      body.append("90天完成。接下来保留真正有用的习惯，按需要调整。程序从明天起不再发送提醒。")
+              return f"90天计划 第{day}天｜{label}", "\n\n".join(body)
+
+          def send(title, body):
+              key = os.environ.get("SCT_SENDKEY", "").strip()
+              # 密钥不写入代码、不打印、不放入日志。
+              if not re.fullmatch(r"SCT[A-Za-z0-9_-]+", key):
+                  print("未设置有效的 SCT_SENDKEY；请在 GitHub Secrets 中配置。", file=sys.stderr)
+                  return 2
+              url = "https://sctapi.ftqq.com/" + key + ".send"
+              payload = urllib.parse.urlencode({"title": title, "desp": body, "channel": "9"}).encode()
+              request = urllib.request.Request(url, data=payload, method="POST",
+                  headers={"Content-Type":"application/x-www-form-urlencoded", "User-Agent":"personal-plan-reminder/1.0"})
+              try:
+                  with urllib.request.urlopen(request, timeout=25) as response:
+                      result = json.loads(response.read().decode())
+                  if str(result.get("code")) != "0":
+                      print("推送服务拒绝请求；请检查服务号绑定、密钥、通道及当日额度。", file=sys.stderr)
+                      return 1
+              except Exception:
+                  # 异常可能包含完整URL，故不打印原始异常，防止密钥泄露。
+                  print("推送请求失败或结果未知；请检查网络与服务后台，不自动重试以减少重复通知。", file=sys.stderr)
+                  return 1
+              print("推送服务已接受请求；请在微信确认实际收到。")
+              return 0
+
+          def main():
+              parser = argparse.ArgumentParser()
+              parser.add_argument("--slot", choices=["morning","afternoon","evening","test"])
+              parser.add_argument("--preview-day", type=int, help="仅本地预览，不发消息")
+              args = parser.parse_args()
+              event_name = os.environ.get("EVENT_NAME", "")
+              schedule = os.environ.get("EVENT_SCHEDULE", "")
+              slot = args.slot or (SCHEDULES.get(schedule) if event_name == "schedule" else os.environ.get("MANUAL_SLOT", "test"))
+              if args.preview_day is not None:
+                  title, body = message(args.preview_day, slot if slot in TIMES else "morning")
+                  print(title+"\n"+body)
+                  return 0
+              if slot == "test":
+                  return send("90天计划｜推送测试", "收到这条消息，说明微信提醒通道已经接通。")
+              if slot not in TIMES:
+                  print("无法识别提醒时段。", file=sys.stderr); return 2
+              if os.environ.get("PLAN_ENABLED", "true").lower() == "false":
+                  print("计划已暂停。"); return 0
+              start_value = os.environ.get("START_DATE", "").strip()
+              if not start_value:
+                  print("尚未设置 START_DATE（YYYY-MM-DD）；本次不发送。"); return 0
+              try:
+                  start = dt.date.fromisoformat(start_value)
+              except ValueError:
+                  print("START_DATE 格式错误。请使用 YYYY-MM-DD。", file=sys.stderr); return 2
+              now = dt.datetime.now(TZ)
+              day = (now.date()-start).days+1
+              if not 1 <= day <= 90:
+                  print("不在90天计划范围内；本次不发送。"); return 0
+              # 云端可能排队，超过两个小时的定时任务跳过，避免深夜打扰。
+              if event_name == "schedule":
+                  hour, minute = TIMES[slot]
+                  expected = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+                  lag = (now-expected).total_seconds()
+                  if lag < -60 or lag > 7200:
+                      print("定时任务过早或延迟超过两小时；跳过本次。"); return 0
+              return send(*message(day, slot))
+          if __name__ == "__main__":
+              raise SystemExit(main())
+          PYCODE
