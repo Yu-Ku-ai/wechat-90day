@@ -1,18 +1,22 @@
 name: 90天微信行动提醒
 on:
   schedule:
-    - cron: '35 0 * * *'   # 北京时间 08:35
-    - cron: '5 6 * * *'    # 北京时间 14:05
-    - cron: '5 14 * * *'   # 北京时间 22:05
+    # 主提醒和备用触发（UTC；北京时间 +8）
+    - cron: '35 0,1,2,3,4 * * *'  # 08:35至12:35
+    - cron: '5 6,7,8,9,10 * * *'  # 14:05至18:05
+    - cron: '5,35 14,15 * * *'    # 22:05至23:35
   workflow_dispatch:
     inputs:
       slot:
-        description: 'test=测试通道；其他选项=立即发送当天提醒'
+        description: 'test=测试通道；其他选项=立即尝试发送当天指定提醒（已发送则跳过）'
         type: choice
         default: test
         options: [test, morning, afternoon, evening]
 permissions:
-  contents: read
+  contents: write
+concurrency:
+  group: wechat90-reminder
+  cancel-in-progress: false
 jobs:
   remind:
     runs-on: ubuntu-latest
@@ -22,8 +26,8 @@ jobs:
       START_DATE: ${{ vars.START_DATE }}
       PLAN_ENABLED: ${{ vars.PLAN_ENABLED }}
       EVENT_NAME: ${{ github.event_name }}
-      EVENT_SCHEDULE: ${{ github.event.schedule }}
       MANUAL_SLOT: ${{ inputs.slot }}
+      GH_TOKEN: ${{ github.token }}
     steps:
       - name: 执行提醒
         shell: bash
@@ -32,6 +36,7 @@ jobs:
           # -*- coding: utf-8 -*-
           """90天行动提醒；仅依赖 Python 3.9+ 标准库。"""
           import argparse
+          import base64
           import datetime as dt
           import json
           import os
@@ -39,10 +44,72 @@ jobs:
           import sys
           import urllib.parse
           import urllib.request
+          import urllib.error
           from zoneinfo import ZoneInfo
 
           TZ = ZoneInfo("Asia/Shanghai")
-          SCHEDULES = {"35 0 * * *": "morning", "5 6 * * *": "afternoon", "5 14 * * *": "evening"}
+          # 已确认旧版于2026-12-25手动发送了早间正式消息；迁移时避免重复。
+          PREVIOUSLY_SENT = {"2026-12-25:morning"}
+          STATE_PATH = ".wechat90-sent.json"
+          WINDOWS = {"morning": (8*60+35, 13*60), "afternoon": (14*60+5, 19*60), "evening": (22*60+5, 24*60)}
+
+          def current_slot(now):
+              minute = now.hour*60 + now.minute
+              return next((slot for slot,(lo,hi) in WINDOWS.items() if lo <= minute < hi), None)
+
+          def github_state_request(method, data=None):
+              repo = os.environ.get("GITHUB_REPOSITORY", "")
+              token = os.environ.get("GH_TOKEN", "")
+              branch = os.environ.get("GITHUB_REF_NAME", "")
+              if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo) or not token or not branch:
+                  raise RuntimeError("缺少 GitHub 仓库信息或运行令牌。")
+              url = "https://api.github.com/repos/" + repo + "/contents/" + STATE_PATH
+              if method == "GET":
+                  url += "?" + urllib.parse.urlencode({"ref": branch})
+              else:
+                  data = {**data, "branch": branch}
+              req = urllib.request.Request(url, method=method,
+                  data=json.dumps(data).encode() if data is not None else None,
+                  headers={"Authorization": "Bearer " + token, "Accept":"application/vnd.github+json",
+                           "X-GitHub-Api-Version":"2022-11-28", "Content-Type":"application/json",
+                           "User-Agent":"wechat90-reminder/2.0"})
+              try:
+                  with urllib.request.urlopen(req, timeout=20) as response:
+                      return json.loads(response.read().decode())
+              except urllib.error.HTTPError as e:
+                  if method == "GET" and e.code == 404:
+                      return None
+                  raise RuntimeError(f"GitHub状态读写失败（HTTP {e.code}）。") from None
+              except Exception:
+                  raise RuntimeError("GitHub状态读写失败或结果未知。") from None
+
+          def reserve_slot(date, slot):
+              key = f"{date.isoformat()}:{slot}"
+              if key in PREVIOUSLY_SENT:
+                  print("旧版已确认发送，跳过重复提醒。")
+                  return False
+              saved = github_state_request("GET")
+              if saved is None:
+                  state = {}
+                  sha = None
+              else:
+                  state = json.loads(base64.b64decode(saved["content"]))
+                  sha = saved["sha"]
+                  if not isinstance(state, dict):
+                      raise RuntimeError("防重记录格式异常；未发送。")
+              if key in state:
+                  print("这个日期、时段已有发送记录，跳过重复提醒。")
+                  return False
+              # 发送前原子式写入，GitHub 用 SHA 防止并发覆盖。
+              # 若发送结果未知，不自动解除预约，可避免重复。
+              state[key] = "attempted"
+              data = {"message":"chore: record reminder slot",
+                      "content":base64.b64encode(json.dumps(state, sort_keys=True, indent=2).encode()).decode()}
+              if sha:
+                  data["sha"] = sha
+              github_state_request("PUT", data)
+              return True
+
           TIMES = {"morning": (8, 35), "afternoon": (14, 5), "evening": (22, 5)}
           PHASES = [
               (14, "恢复生活秩序",
@@ -124,8 +191,8 @@ jobs:
               parser.add_argument("--preview-day", type=int, help="仅本地预览，不发消息")
               args = parser.parse_args()
               event_name = os.environ.get("EVENT_NAME", "")
-              schedule = os.environ.get("EVENT_SCHEDULE", "")
-              slot = args.slot or (SCHEDULES.get(schedule) if event_name == "schedule" else os.environ.get("MANUAL_SLOT", "test"))
+              now = dt.datetime.now(TZ)
+              slot = args.slot or (current_slot(now) if event_name == "schedule" else os.environ.get("MANUAL_SLOT", "test"))
               if args.preview_day is not None:
                   title, body = message(args.preview_day, slot if slot in TIMES else "morning")
                   print(title+"\n"+body)
@@ -133,6 +200,8 @@ jobs:
               if slot == "test":
                   return send("90天计划｜推送测试", "收到这条消息，说明微信提醒通道已经接通。")
               if slot not in TIMES:
+                  if event_name == "schedule":
+                      print("当前不在提醒窗口内；不发送。"); return 0
                   print("无法识别提醒时段。", file=sys.stderr); return 2
               if os.environ.get("PLAN_ENABLED", "true").lower() == "false":
                   print("计划已暂停。"); return 0
@@ -143,17 +212,19 @@ jobs:
                   start = dt.date.fromisoformat(start_value)
               except ValueError:
                   print("START_DATE 格式错误。请使用 YYYY-MM-DD。", file=sys.stderr); return 2
-              now = dt.datetime.now(TZ)
               day = (now.date()-start).days+1
               if not 1 <= day <= 90:
                   print("不在90天计划范围内；本次不发送。"); return 0
-              # 云端可能排队，超过两个小时的定时任务跳过，避免深夜打扰。
-              if event_name == "schedule":
-                  hour, minute = TIMES[slot]
-                  expected = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
-                  lag = (now-expected).total_seconds()
-                  if lag < -60 or lag > 7200:
-                      print("定时任务过早或延迟超过两小时；跳过本次。"); return 0
+              if not re.fullmatch(r"SCT[A-Za-z0-9_-]+", os.environ.get("SCT_SENDKEY", "").strip()):
+                  print("未设置有效的 SCT_SENDKEY；未记录或发送。", file=sys.stderr); return 2
+              try:
+                  if not reserve_slot(now.date(), slot):
+                      return 0
+              except Exception as e:
+                  # 不输出原始网络请求、密钥或令牌。
+                  print("防重记录未能确认，禁止发送；请检查 GitHub 权限和状态文件。", file=sys.stderr)
+                  return 1
+              print(f"已预约当天第 {day} 天的 {slot} 时段。")
               return send(*message(day, slot))
           if __name__ == "__main__":
               raise SystemExit(main())
